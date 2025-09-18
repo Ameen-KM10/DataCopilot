@@ -1,7 +1,8 @@
 import os
+
 import pandas as pd
 from flask import Flask, request, jsonify
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 import torch
 from sentence_transformers import SentenceTransformer
 import faiss
@@ -11,17 +12,17 @@ from datetime import datetime
 import hashlib
 from flask_cors import CORS # Import CORS
 
-# Load smaller, faster model for better performance
-model_name = "microsoft/DialoGPT-small"  # Much faster than Qwen
+
+# Load larger instruction-following model for better answers
+model_name = "google/flan-t5-base"
 tokenizer = AutoTokenizer.from_pretrained(model_name)
-if tokenizer.pad_token is None:
-    tokenizer.pad_token = tokenizer.eos_token
-model = AutoModelForCausalLM.from_pretrained(model_name)
+model = AutoModelForSeq2SeqLM.from_pretrained(model_name)
 
 # Initialize sentence transformer for embeddings
 embedding_model = SentenceTransformer('all-MiniLM-L6-v2')
 
 # In-memory stores
+# In-memory stores (for dev only; use persistent store for production)
 vector_store = None
 text_chunks = []
 dataframes = {}
@@ -226,54 +227,192 @@ def retrieve_relevant_context(question, top_k=3):
 
     return relevant_chunks
 
+
 def generate_smart_response(question, context):
-    """Generate response using a faster, template-based approach with fallback to model"""
+    """Generate response using a template-based approach with fallback to instruction-tuned model"""
+
 
     # Quick template-based responses for common questions
     question_lower = question.lower()
+    df = dataframes.get('main')
+
+    # Table-related requests
+    table = None
+    import math
+    def sanitize_table(table):
+        # Convert NaN/None/np.nan to None (which becomes null in JSON)
+        def sanitize_val(val):
+            if val is None:
+                return None
+            if isinstance(val, float) and (math.isnan(val) or val == float('inf') or val == float('-inf')):
+                return None
+            return val
+        return [
+            {k: sanitize_val(v) for k, v in row.items()}
+            for row in table
+        ]
+
+    if df is not None:
+        import re
+        # Filtered rows: e.g. 'rows with country as norway'
+        filter_match = re.search(r"rows? with ([\w_]+) (as|=|equals|is) ([\w\s]+)", question_lower)
+        if filter_match:
+            col = filter_match.group(1).strip()
+            val = filter_match.group(3).strip().capitalize()
+            if col in df.columns:
+                filtered = df[df[col].astype(str).str.lower() == val.lower()]
+                table = filtered.head(10).to_dict(orient="records")
+                table = sanitize_table(table)
+                return {
+                    "answer": f"Here are rows where {col} is {val}:",
+                    "table": table,
+                    "columns": list(filtered.columns),
+                }
+        # If user asks for a specific record by index
+        match = re.search(r"record (\d+)", question_lower)
+        if match:
+            idx = int(match.group(1))
+            if 0 <= idx < len(df):
+                row = df.iloc[[idx]]
+                table = row.to_dict(orient="records")
+                table = sanitize_table(table)
+                return {
+                    "answer": f"Here is record {idx} from the dataset:",
+                    "table": table,
+                    "columns": list(row.columns),
+                }
+        # Handle 'first N rows' and 'last N rows'
+        import re
+        first_n_match = re.search(r'(first|top)\s*(\d+)\s*rows?', question_lower)
+        last_n_match = re.search(r'(last|bottom)\s*(\d+)\s*rows?', question_lower)
+        if first_n_match:
+            n = int(first_n_match.group(2))
+            sample = df.head(n)
+            table = sample.to_dict(orient="records")
+            table = sanitize_table(table)
+            return {
+                "answer": f"Here are the first {n} rows from the dataset:",
+                "table": table,
+                "columns": list(sample.columns),
+            }
+        if last_n_match:
+            n = int(last_n_match.group(2))
+            sample = df.tail(n)
+            table = sample.to_dict(orient="records")
+            table = sanitize_table(table)
+            return {
+                "answer": f"Here are the last {n} rows from the dataset:",
+                "table": table,
+                "columns": list(sample.columns),
+            }
+        # Otherwise, show first 5 rows as sample
+        if (
+            "sample data" in question_lower
+            or "sample row" in question_lower
+            or "show me" in question_lower
+            or "display" in question_lower
+            or "record" in question_lower
+        ):
+            sample = df.head(5)
+            table = sample.to_dict(orient="records")
+            table = sanitize_table(table)
+            return {
+                "answer": "Here are some sample rows from the dataset:",
+                "table": table,
+                "columns": list(sample.columns),
+            }
 
     if any(keyword in question_lower for keyword in ['how many', 'count', 'number of']):
         if 'rows' in question_lower or 'records' in question_lower:
-            df = dataframes.get('main')
             if df is not None:
-                return f"The dataset contains {len(df)} rows/records."
+                return {"answer": f"The dataset contains {len(df)} rows/records."}
 
     if any(keyword in question_lower for keyword in ['columns', 'features', 'variables']):
-        df = dataframes.get('main')
         if df is not None:
-            return f"The dataset has {len(df.columns)} columns: {', '.join(df.columns)}."
+            return {"answer": f"The dataset has {len(df.columns)} columns: {', '.join(df.columns)}."}
 
     if any(keyword in question_lower for keyword in ['missing', 'null', 'empty']):
-        df = dataframes.get('main')
         if df is not None:
             missing_info = df.isnull().sum()
             missing_cols = missing_info[missing_info > 0]
             if len(missing_cols) == 0:
-                return "There are no missing values in the dataset."
+                return {"answer": "There are no missing values in the dataset."}
             else:
-                return f"Missing values found in: {', '.join([f'{col} ({count})' for col, count in missing_cols.items()])}."
+                return {"answer": f"Missing values found in: {', '.join([f'{col} ({count})' for col, count in missing_cols.items()])}."}
 
-    # Fallback to model-based generation for complex questions
+    # Fallback to instruction-tuned model for complex questions
+    # Gather more explicit context for the prompt
+    df = dataframes.get('main')
+    column_types = detect_column_types(df) if df is not None else {}
+    column_info = []
+    if df is not None:
+        for col in df.columns:
+            col_type = column_types.get(col, 'unknown')
+            non_null = df[col].count()
+            unique_count = df[col].nunique()
+            sample_val = df[col].dropna().iloc[0] if df[col].dropna().shape[0] > 0 else "N/A"
+            column_info.append(f"{col} ({col_type}): {non_null} non-null, {unique_count} unique, sample: {sample_val}")
+    column_info_str = "; ".join(column_info)
+
+    # Add sample rows
+    sample_rows = []
+    if df is not None:
+        for i, row in df.head(2).iterrows():
+            row_text = ", ".join([f"{col}={val}" for col, val in row.items()])
+            sample_rows.append(f"Row {i}: {row_text}")
+    sample_rows_str = " | ".join(sample_rows)
+
+    context_text = "\n".join(context) if context else "No specific context found."
+    enhanced_prompt = (
+        f"You are a professional data analyst.\n"
+        f"Dataset context: {context_text}\n"
+        f"Column details: {column_info_str}\n"
+        f"Sample rows: {sample_rows_str}\n"
+        f"User question: {question}\n"
+        f"Provide a clear, detailed, and industry-grade answer."
+    )
+    print("[DEBUG] Prompt to model:\n", enhanced_prompt)
+
     try:
-        context_text = "\n".join(context) if context else "No specific context found."
-        enhanced_prompt = f"Based on this data context: {context_text}\n\nUser question: {question}\n\nProvide a brief, helpful answer:"
-
-        inputs = tokenizer(enhanced_prompt, return_tensors="pt", max_length=512, truncation=True)
-        outputs = model.generate(**inputs, max_new_tokens=100, temperature=0.7, do_sample=True)
+        # For Flan-T5, use tokenizer and model for Seq2Seq
+        input_ids = tokenizer(enhanced_prompt, return_tensors="pt").input_ids
+        outputs = model.generate(input_ids, max_length=256, num_beams=4, early_stopping=True)
         response = tokenizer.decode(outputs[0], skip_special_tokens=True)
+        print("[DEBUG] Raw model output:\n", response)
 
-        # Extract the answer part
-        if "Provide a brief, helpful answer:" in response:
-            answer = response.split("Provide a brief, helpful answer:")[-1].strip()
-        else:
-            answer = response.strip()
+        answer = response.strip()
+        print("[DEBUG] Final answer:", answer)
 
-        return answer
+        # Try to parse row summaries like 'Row 3: ... Row 4: ...' into a table
+        import re
+        row_pattern = re.compile(r"Row \d+: ([^\n]+)")
+        rows = row_pattern.findall(answer)
+        if rows:
+            # Try to parse each row into a dict
+            parsed_rows = []
+            columns = set()
+            for row in rows:
+                items = [item.strip() for item in row.split(",") if "=" in item]
+                row_dict = {}
+                for item in items:
+                    k, v = item.split("=", 1)
+                    row_dict[k.strip()] = v.strip()
+                    columns.add(k.strip())
+                parsed_rows.append(row_dict)
+            columns = list(columns)
+            return {
+                "answer": "Here are the rows:",
+                "table": parsed_rows,
+                "columns": columns,
+            }
+
+        return {"answer": answer}
     except Exception as e:
+        print("[DEBUG] Exception in generate_smart_response:", e)
         # Final fallback: use context directly
         if context:
-            return f"Based on the data: {context[0][:200]}..."
-        return "I couldn't generate a response. Please try rephrasing your question."
+            return {"answer": f"Based on the data: {context[0][:200]}..."}
+        return {"answer": "I couldn't generate a response. Please try rephrasing your question."}
 
 app = Flask(__name__)
 # Enable CORS for the entire app. This allows your React frontend to communicate with it.
@@ -369,17 +508,36 @@ def ask_question():
         relevant_context = retrieve_relevant_context(question)
 
         # Generate smart response using faster approach
-        answer = generate_smart_response(question, relevant_context)
 
+        result = generate_smart_response(question, relevant_context)
+
+        # Correct cache check: use md5 hash of question
+        cache_key = hashlib.md5(question.encode()).hexdigest()
+        is_cached = cache_key in response_cache
+
+        print("Returning answer:", result)
+        # If result is a dict (table or answer), merge with context/question/cached
+        if isinstance(result, dict):
+            result.update({
+                "context": relevant_context,
+                "question": question,
+                "cached": is_cached
+            })
+            return jsonify(result), 200
+        # Otherwise, treat as plain answer
         return jsonify({
-            "answer": answer,
+            "answer": result,
             "context": relevant_context,
             "question": question,
-            "cached": question in [hashlib.md5(q.encode()).hexdigest() for q in response_cache.keys()]
+            "cached": is_cached
         }), 200
 
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        # Debug: print the error to the backend console
+        print('Error in /ask:', e)
+        # In production, log error and return generic message
+        # import logging; logging.exception(e)
+        return jsonify({"error": "An internal error occurred. Please try again later."}), 500
 
 if __name__ == '__main__':
     app.run(debug=True)
